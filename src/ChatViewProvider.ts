@@ -84,6 +84,7 @@ const VSCODE_ONLY_ACTIONS = new Set<string>([
   "applyConfigJson",
   "openFullView",
   "openMultiChat",
+  "createParallelChat",
   "setCompactMode",
   "duplicateProject",
   "pickAttachment",
@@ -448,6 +449,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private panel: vscode.WebviewPanel | null = null;
   /** One optional grid panel; legacy sidebar/panel/remote remain single-chat. */
   private multiPanel: vscode.WebviewPanel | null = null;
+  private multiPanelReady = false;
+  private pendingMultiFocus?: string;
   private multiInit?: Promise<void>;
   /** A board belongs to this extension host; another window's persistence cannot replace it. */
   private chatSlots?: ChatSlot[];
@@ -522,7 +525,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     for (const [path, controller] of [...this.runs]) {
       if (path.startsWith("chat-") ? !liveChats.has(path) : !known.has(path)) {
         controller.abort();
-        this.denyAllPending(path.startsWith("chat-") ? undefined : path, path.startsWith("chat-") ? path : undefined);
+        if (path.startsWith("chat-")) this.denyAllPending(undefined, { chatId: path });
+        else this.denyAllPending(path);
       }
     }
   }
@@ -1597,7 +1601,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       const removedChatIds = this.getChatSlots().filter((slot) => slot.projectPath === path).map((slot) => slot.chatId);
       for (const chatId of removedChatIds) {
         this.runs.get(chatId)?.abort();
-        this.denyAllPending(path, chatId);
+        this.denyAllPending(path, { chatId });
       }
       if (removedChatIds.length) {
         const removed = new Set(removedChatIds);
@@ -2797,11 +2801,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.setCompactMode(false);
   }
 
-  private postMultiBoardState() {
+  private postMultiBoardState(focusChatId = this.pendingMultiFocus) {
     if (!this.multiPanel) return;
     this.multiPanel.webview.postMessage({
       type: "multiState",
       boardId: this.getMultiBoardId(),
+      ...(focusChatId ? { focusChatId } : {}),
       projects: this.getProjects(),
       archivedProjects: this.getArchivedProjects(),
       chats: this.getChatSlots().map((slot) => this.chatDescriptor(slot)),
@@ -2834,9 +2839,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async openMultiChat() {
+  private async openMultiChat(focusChatId?: string, serialized = false) {
+    if (focusChatId && !this.multiPanelReady) this.pendingMultiFocus = focusChatId;
     if (this.multiPanel) {
       this.multiPanel.reveal();
+      if (focusChatId) this.postMultiBoardState(focusChatId);
       this.postRuntimeSettings();
       this.postMultiModels();
       return;
@@ -2849,7 +2856,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, "dist")] },
     );
     this.attachMultiChatPanel(panel);
-    await this.ensureMultiChats();
+    if (serialized) await this.ensureMultiChats();
+    else await this.serializeMultiMutation(async () => {
+      if (this.multiPanel === panel) await this.ensureMultiChats();
+    });
   }
 
   /** VS Code supplies the original tab and its own snapshot, even in a shared workspace. */
@@ -2905,6 +2915,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       disposed.dispose();
       if (this.multiPanel === panel) {
         this.multiPanel = null;
+        this.multiPanelReady = false;
+        this.pendingMultiFocus = undefined;
         void this.compactModeController().detach(panel);
       }
     });
@@ -2921,9 +2933,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.postMultiBoardState();
   }
 
+  private async createParallelChat(msg: Extract<WebviewToHost, { type: "createParallelChat" }>, surface?: "view" | "panel" | "multi-panel") {
+    if (!surface) return;
+    const board = surface === "multi-panel";
+    const currentSurface = () => board ? this.multiPanel : surface === "panel" ? this.panel : this.view;
+    const origin = currentSurface();
+    if (!origin) return;
+    const reject = (message: string) => {
+      if (origin === currentSurface()) void vscode.window.showErrorMessage(message);
+    };
+    await this.serializeMultiMutation(async () => {
+      if (origin !== currentSurface()) return;
+      const binding = this.surfaceRecordBinding(msg.projectPath, msg.chatId, "vscode", surface);
+      if (!binding || binding.key !== msg.projectPath || binding.record.id !== msg.recordId || (!board && msg.chatId !== undefined)) {
+        reject("Исходный чат или проект изменился. Откройте параллельный чат из текущей сессии.");
+        return;
+      }
+      let slot: ChatSlot | null;
+      try {
+        slot = await this.createChatSlot(binding.key);
+      } catch {
+        reject("Не удалось сохранить параллельный чат. Повторите попытку.");
+        return;
+      }
+      if (!slot) { reject("Проект больше недоступен."); return; }
+      if (board) this.postMultiBoardState(slot.chatId);
+      else {
+        // Saving the requested slot first prevents the four-tile startup layout on a pristine board.
+        try { await this.openMultiChat(slot.chatId, true); }
+        catch { reject("Чат сохранён. Откройте мультичат, чтобы продолжить."); }
+      }
+    });
+  }
+
   private async removeMultiChat(chatId: string) {
     this.runs.get(chatId)?.abort();
-    this.denyAllPending(undefined, chatId);
+    this.denyAllPending(undefined, { chatId });
     await this.saveChatSlots(this.getChatSlots().filter((slot) => slot.chatId !== chatId));
     this.postMultiBoardState();
   }
@@ -3116,7 +3161,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       recordId: record.id,
       agent: choice.agent,
     };
-    await this.saveChatSlots([...this.getChatSlots(), slot]);
+    try {
+      await this.saveChatSlots([...this.getChatSlots(), slot]);
+    } catch (error) {
+      // A partial layout rollback keeps pins for every record that may still be durable.
+      if (!this.savedBoardRecordIds(key).has(record.id)) await this.mutateProjectStore(key, store => {
+        store.sessions = store.sessions.filter(entry => entry.id !== record.id);
+      });
+      throw error;
+    }
     await this.rememberVisibleChoice(choice);
     return slot;
   }
@@ -4922,6 +4975,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
       await this.saveChatSlots(this.getChatSlots().map((entry) => entry.chatId === chatId
         ? { ...entry, recordId: record.id, agent: choice.agent } : entry));
+      this.denyAllPending(slot.projectPath, { chatId });
       if (!record.apiProfile) await this.rememberVisibleChoice(choice);
       await this.mutateProjectStore(slot.projectPath, store => this.pruneEmptySessions(store, slot.projectPath));
       await this.postMultiState(chatId);
@@ -4930,7 +4984,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (active) {
       this.runs.get(projectKey(active))?.abort();
-      this.denyAllPending(projectKey(active));
+      this.denyAllPending(projectKey(active), { chatId: undefined });
     }
     let keptPrevious = false;
     if (active) {
@@ -5089,7 +5143,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
     }
-    if ((msg.type === "send" || msg.type === "steer") && (source === "remote" || surface !== undefined) &&
+    if ((msg.type === "send" || msg.type === "steer" || msg.type === "stop" || msg.type === "newSession" || msg.type === "permission") &&
+        (source === "remote" || surface !== undefined) &&
         (surface === "multi-panel" ? !msg.chatId : !!msg.chatId)) return;
     switch (msg.type) {
       case "revealProjectAccess":
@@ -5137,6 +5192,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (surface === "multi-panel") {
           await this.postApiProviders();
           await this.ensureMultiChats();
+          this.multiPanelReady = !!this.multiPanel;
+          this.pendingMultiFocus = undefined;
           this.postCompactModeState();
         }
         break;
@@ -5145,6 +5202,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "createChat":
         if (surface === "multi-panel") await this.createMultiChat(msg.projectPath);
+        break;
+      case "createParallelChat":
+        await this.createParallelChat(msg, surface);
         break;
       case "removeChat":
         if (surface === "multi-panel") await this.removeMultiChat(msg.chatId);
@@ -5163,37 +5223,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "stop": {
         const slot = this.findChatSlot(msg.chatId);
-        const requested = msg.path ?? this.getActiveProjectKey();
-        const target = msg.chatId ?? requested;
-        if (target) this.messageEditPreparations?.get(target)?.controller.abort();
-        // Ищем, что останавливать: запрошенный проект → единственный запуск.
-        const runTarget =
-          target && this.runs.has(target)
-            ? target
-            : !target && this.runs.size === 1
-              ? [...this.runs.keys()][0]
-              : undefined;
-        if (runTarget) {
-          const controller = this.runs.get(runTarget);
-          this.postScoped(slot?.projectPath ?? requested ?? "", { type: "activity", label: "Останавливаю…" }, msg.chatId);
-          controller?.abort();
-          this.denyAllPending(slot?.projectPath ?? requested, msg.chatId);
+        if (msg.chatId && (!slot || (msg.path && msg.path !== slot.projectPath))) break;
+        const requested = slot?.projectPath ?? msg.path ?? this.getActiveProjectKey();
+        if (!requested || (!slot && !this.getProjects().some(project => projectKey(project) === requested))) break;
+        const runTarget = msg.chatId ?? requested;
+        this.messageEditPreparations?.get(runTarget)?.controller.abort();
+        const controller = this.runs.get(runTarget);
+        if (controller) {
+          this.postScoped(requested, { type: "activity", label: "Останавливаю…" }, msg.chatId);
+          controller.abort();
+          this.denyAllPending(requested, { chatId: msg.chatId });
           // Страховка: бэкенд не завершился за 6 с — принудительно чистим UI.
           setTimeout(() => {
-            if (controller && this.runs.get(runTarget) === controller) {
+            if (this.runs.get(runTarget) === controller) {
               this.runs.delete(runTarget);
-              this.postScoped(slot?.projectPath ?? requested ?? "", { type: "busy", value: false }, msg.chatId);
-              this.postScoped(slot?.projectPath ?? requested ?? "", {
+              this.postScoped(requested, { type: "busy", value: false }, msg.chatId);
+              this.postScoped(requested, {
                 type: "error",
                 message: "Ход остановлен принудительно: бэкенд не ответил на прерывание.",
               }, msg.chatId);
             }
           }, 6000);
-        } else if (requested) {
+        } else {
           // Запусков нет, а UI считает проект занятым (рассинхрон после
           // перезагрузки) — «Стоп» приводит панель в порядок.
-          this.denyAllPending(requested, msg.chatId);
-          this.postScoped(slot?.projectPath ?? requested, { type: "busy", value: false }, msg.chatId);
+          this.denyAllPending(requested, { chatId: msg.chatId });
+          this.postScoped(requested, { type: "busy", value: false }, msg.chatId);
         }
         break;
       }
@@ -5385,7 +5440,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await this.showSessions(undefined, msg.chatId);
         break;
       case "openMultiChat":
-        await this.openMultiChat();
+        await this.openMultiChat(undefined, true);
         break;
       case "duplicateProject":
         await this.duplicateProject(msg.path, msg.copyFolder);
@@ -5443,7 +5498,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "permission": {
         const pending = this.pendingPermissions.get(msg.requestId);
-        if (pending && (!pending.chatId || pending.chatId === msg.chatId)) {
+        if (pending && pending.chatId === msg.chatId) {
           this.pendingPermissions.delete(msg.requestId);
           await pending.resolve({ allow: msg.allow, answer: msg.answer });
         }
@@ -5558,11 +5613,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  /** Отклонить зависшие подтверждения: по проекту или все (path не задан). */
-  private denyAllPending(path?: string, chatId?: string) {
+  /** Providing an owner targets one chat; the ordinary chat has no chatId. */
+  private denyAllPending(path?: string, owner?: { chatId: string | undefined }) {
     for (const [requestId, pending] of [...this.pendingPermissions]) {
       if (path && pending.path !== path) continue;
-      if (chatId && pending.chatId !== chatId) continue;
+      if (owner && pending.chatId !== owner.chatId) continue;
       pending.resolve({ allow: false });
       this.pendingPermissions.delete(requestId);
       this.postScoped(pending.path, { type: "permissionResolved", requestId, allow: false }, pending.chatId);

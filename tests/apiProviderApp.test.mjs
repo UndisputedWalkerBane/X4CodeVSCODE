@@ -32,10 +32,13 @@ const ChatTile = App().type;
 window.__AGENT_HUB_REMOTE__ = true;
 const RemoteChatTile = (await import(`${pathToFileURL(outfile)}?remote`)).App().type;
 delete window.__AGENT_HUB_REMOTE__;
+window.__AGENT_HUB_SURFACE__ = "multi-panel";
+const MultiChatBoard = (await import(`${pathToFileURL(outfile)}?board`)).App().type;
+delete window.__AGENT_HUB_SURFACE__;
 const project = { id: "project-one", name: "One", path: "/same/folder" };
 function nodes(node) { return Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === "object" ? [node, ...nodes(node.props?.children)] : []; }
 const textOf = node => node == null || typeof node === "boolean" ? "" : Array.isArray(node) ? node.map(textOf).join("") : typeof node === "object" ? textOf(node.props?.children) : String(node);
-function hookRenderer() {
+function hookRenderer(commitRefs) {
   const slots = []; let cursor = 0, dirty = false, effects = [];
   const hooks = {
     state(initial) { const i = cursor++; if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
@@ -47,7 +50,7 @@ function hookRenderer() {
   };
   return {
     render(Component, props) { for (let n = 0; n < 30; n++) { globalThis[hookKey] = hooks; cursor = 0; dirty = false; effects = [];
-      const tree = Component(props); effects.forEach(effect => effect()); if (!dirty) return tree; } assert.fail("render did not settle"); },
+      const tree = Component(props); commitRefs?.(tree); effects.forEach(effect => effect()); if (!dirty) return tree; } assert.fail("render did not settle"); },
     dispose: () => slots.forEach(slot => slot?.cleanup?.()),
   };
 }
@@ -57,10 +60,10 @@ const pinned = { apiProfileId: profile.id, apiProfileName: "Saved profile name",
 const primary = { type: "agentInfo", path: project.id, recordId: "native-one", agent: "codex" };
 const settings = { project: null, claude: {}, codex: {}, secretEnvNames: [], autoAllowTools: [], autoAllowBash: [] };
 
-function setup(t, Component = ChatTile, props = {}) {
+function setup(t, Component = ChatTile, props = {}, commitRefs) {
   commands = [];
   listeners = new Set();
-  const renderer = hookRenderer();
+  const renderer = hookRenderer(commitRefs);
   t.after(renderer.dispose);
   const h = {
     render() { h.tree = renderer.render(Component, props); },
@@ -79,6 +82,73 @@ function setup(t, Component = ChatTile, props = {}) {
   h.deliver({ type: "apiProviders", profiles: [profile, other] });
   return h;
 }
+
+const parallelChat = "＋ Параллельный чат";
+
+test("ordinary and tile chats open an independent chat while idle or busy, preserving the source draft", t => {
+  for (const chatId of [undefined, "second-tile"]) {
+    const recordId = chatId ? "second-record" : primary.recordId;
+    const h = setup(t, ChatTile, chatId ? { chatId, initialAgent: "codex", initialProjectPath: project.id, initialRecordId: recordId } : {});
+    if (!chatId) assert.equal(h.button(parallelChat)?.props.disabled, true, "wait for a confirmed source record");
+    h.event({ ...primary, recordId });
+    h.draft("Unsent source draft");
+    for (const busy of [false, true]) {
+      h.event({ type: "busy", value: busy });
+      assert.equal(h.button("＋ Новая").props.disabled, busy);
+      const before = commands.length;
+      h.click(parallelChat);
+      assert.deepEqual(commands.slice(before), [{ type: "createParallelChat", projectPath: project.id, recordId, ...(chatId && { chatId }) }]);
+      assert.equal(h.composer().props.value, "Unsent source draft");
+    }
+    h.event({ type: "busy", value: false });
+    h.change("api:abliteration");
+    assert.equal(h.button(parallelChat).props.disabled, true, "provider change is awaiting its record");
+  }
+});
+
+test("a parallel chat is unavailable for an archived project or from a remote client", t => {
+  const h = setup(t);
+  h.event(primary);
+  h.event({ type: "projects", projects: [], archivedProjects: [project], activePath: project.id });
+  assert.equal(h.button(parallelChat)?.props.disabled, true);
+  const remote = setup(t, RemoteChatTile);
+  remote.event(primary);
+  assert.ok(!remote.button(parallelChat) || remote.button(parallelChat).props.hidden);
+});
+
+test("only an explicitly requested tile is revealed and focused, including when the archive is open", t => {
+  const actions = [];
+  const h = setup(t, MultiChatBoard, {}, tree => {
+    for (const tile of nodes(tree).filter(node => node.type === "section")) {
+      const ref = tile.props.ref;
+      if (!ref) continue;
+      const element = {
+        scrollIntoView() { actions.push(["reveal", tile.key]); },
+        querySelector() { return { focus() { actions.push(["focus", tile.key]); } }; },
+      };
+      if (typeof ref === "function") ref(element);
+      else ref.current = element;
+    }
+  });
+  const chats = Array.from({ length: 6 }, (_, i) => ({
+    chatId: `tile-${i}`, projectPath: project.id, recordId: `record-${i}`, agent: "codex", title: `Chat ${i}`,
+  }));
+  const snapshot = { type: "multiState", boardId: "test", projects: [project], chats };
+  h.deliver(snapshot);
+  h.click("📦 Архив");
+  h.deliver(snapshot);
+  assert.equal(h.find(node => node.props.className === "multi-chat-grid").props.hidden, true);
+  assert.deepEqual(actions, []);
+  h.deliver({ ...snapshot, focusChatId: "tile-5" });
+  assert.equal(h.find(node => node.props.className === "multi-chat-grid").props.hidden, false);
+  assert.deepEqual(actions, [["reveal", "tile-5"], ["focus", "tile-5"]]);
+  h.click("📦 Архив");
+  h.deliver({ ...snapshot, focusChatId: "tile-5" });
+  assert.equal(h.find(node => node.props.className === "multi-chat-grid").props.hidden, true);
+  h.deliver(snapshot);
+  assert.equal(actions.length, 2);
+  assert.equal("focusChatId" in persisted.at(-1), false);
+});
 
 test("single chat selects a named API only after its matching ack and restores native Codex explicitly", t => {
   const h = setup(t);

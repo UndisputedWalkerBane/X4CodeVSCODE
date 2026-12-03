@@ -1591,6 +1591,12 @@ body.resizing-composer {
   grid-template-columns: minmax(0, 1fr);
 }
 
+@media (min-width: 801px) {
+  .multi-chat-grid[data-many-chats] {
+    grid-auto-rows: minmax(430px, 1fr);
+  }
+}
+
 .multi-chat-tile {
   display: flex;
   flex-direction: column;

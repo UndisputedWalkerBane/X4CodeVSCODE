@@ -19,7 +19,7 @@ await build({
     b.onResolve({ filter: /^(vscode|qrcode|node:child_process)$|^\.\/agents\/|^\.\/remoteServer$|^\.\/journal$/ }, ({ path }) => ({ path, namespace: "stub" }));
     b.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => {
       const h = 'globalThis[Symbol.for("agent-hub-multichat-state-tests")].current';
-      if (path === "vscode") return { contents: `export const workspace={getConfiguration:()=>({get:(_key,fallback)=>fallback,update:async()=>{}})}; export const window={createQuickPick:()=>${h}.quickPick,showWarningMessage:async()=>"Удалить"};export const Uri={},commands={},ViewColumn={},ConfigurationTarget={},ProgressLocation={},env={}; export class ThemeIcon{};` };
+      if (path === "vscode") return { contents: `export const workspace={getConfiguration:()=>({get:(_key,fallback)=>fallback,update:async()=>{}})}; export const window={createQuickPick:()=>${h}.quickPick,showErrorMessage:message=>${h}.errors.push(message),showWarningMessage:async()=>"Удалить"};export const Uri={},commands={},ViewColumn={},ConfigurationTarget={},ProgressLocation={},env={}; export class ThemeIcon{};` };
       if (path === "node:child_process") return { contents: 'export const spawn=()=>{throw new Error("unexpected external process")};' };
       if (path === "./journal") return { contents: 'export const readJournalContext=async()=>""; export const buildFinishPrompt=()=>"";' };
       if (path === "./remoteServer") return { contents: 'export class RemoteServer{}; export const enableTailscaleFunnel=()=>{}; export const generateToken=()=>""; export const lanAddresses=()=>[];export const tailscaleInfo=()=>{};' };
@@ -41,7 +41,7 @@ function setup() {
   const records = Array.from({ length: 4 }, (_, i) => record(`record-${i}`));
   const slots = records.map((rec, i) => ({ chatId: `chat-fixture-${i}`, projectPath: projects[0].id, recordId: rec.id, agent: "claude" }));
   const data = new Map([[CHATS, slots], [STORE, { [projects[0].id]: { activeId: null, sessions: records } }]]);
-  const h = { data, projects, records, slots, messages: [], writes: [], beforeUpdate: undefined, quickPick: {} };
+  const h = { data, projects, records, slots, messages: [], errors: [], writes: [], beforeUpdate: undefined, quickPick: {} };
   h.quickPick = { items: [], selectedItems: [], show() {}, hide() {}, dispose() {}, onDidTriggerItemButton(fn) { h.deleteItem = fn; }, onDidAccept(fn) { h.acceptItem = fn; }, onDidHide() {} };
   current = h;
   const p = Object.create(ChatViewProvider.prototype);
@@ -62,6 +62,16 @@ function setup() {
   return h;
 }
 
+for (const action of ["stop", "newSession"]) test(`ordinary ${action} leaves sibling questions and approvals pending`, async () => {
+  const h = setup(), project = h.projects[0].id, resolved = [];
+  for (const [id, chatId] of [["ordinary", undefined], ["tile-one", h.slots[0].chatId], ["tile-two", h.slots[1].chatId]]) {
+    h.p.pendingPermissions.set(id, { path: project, chatId, resolve: () => resolved.push(id) });
+  }
+  await h.p.onMessage({ type: action, path: project }, "vscode", undefined, "view");
+  assert.deepEqual(resolved, ["ordinary"]);
+  assert.deepEqual([...h.p.pendingPermissions.keys()], ["tile-one", "tile-two"]);
+});
+
 test("persisting a tile transcript never replays hydration to any chat", async () => {
   const h = setup();
   await h.send({ type: "saveTranscript", chatId: h.slots[0].chatId, path: h.projects[0].id, recordId: h.records[0].id, items: [{ role: "user", text: "A new title" }] });
@@ -71,6 +81,25 @@ test("persisting a tile transcript never replays hydration to any chat", async (
   h.messages.length = 0;
   await h.send({ type: "saveTranscript", chatId: h.slots[0].chatId, path: h.projects[0].id, recordId: h.records[0].id, items: [{ role: "user", text: "A new title" }, { role: "assistant", text: "Done" }] });
   assert.deepEqual(h.messages, [], "routine persistence must not trigger another state response");
+});
+
+test("Stop, New and permission replies stay with the addressed chat", async () => {
+  const h = setup(), [first, second] = h.slots;
+  const pending = h.p.pendingPermissions, resolved = [];
+  for (const [id, chatId] of [["ordinary", undefined], ["first", first.chatId], ["second", second.chatId]]) {
+    pending.set(id, { path: first.projectPath, chatId, resolve: () => resolved.push(id) });
+  }
+  const controller = new AbortController();
+  h.p.runs.set(second.chatId, controller);
+  await h.p.onMessage({ type: "stop", path: second.chatId }, "vscode", undefined, "view");
+  assert.equal(controller.signal.aborted, false);
+  await h.p.onMessage({ type: "newSession", chatId: first.chatId }, "remote");
+  assert.equal(h.p.findChatSlot(first.chatId).recordId, first.recordId);
+  await h.send({ type: "permission", requestId: "ordinary", allow: true, chatId: first.chatId });
+  assert.deepEqual(resolved, []);
+  await h.send({ type: "newSession", chatId: first.chatId });
+  assert.deepEqual(resolved, ["first"]);
+  assert.deepEqual([...pending.keys()], ["ordinary", "second"]);
 });
 
 test("a delayed save for the replaced tile record cannot overwrite its new transcript", async () => {
@@ -349,6 +378,58 @@ for (const shared of ["record", "CLI session"]) {
     } finally { ownerFinished.resolve(); contenderFinished.resolve(); await ownerTurn; await contenderTurn; }
   });
 }
+
+test("a parallel chat in the running tile's project has an independent transcript, backend and Stop", { timeout: 5000 }, async () => {
+  const h = setup();
+  const source = h.slots[0];
+  const firstFinished = gate(), secondFinished = gate();
+  backendFixture(h, firstFinished, secondFinished);
+  h.records[0].agentIds.claude = "source-cli";
+  h.p.getActiveProject = () => h.projects[1];
+  const send = (slot, text) => h.send({ type: "send", chatId: slot.chatId, path: slot.projectPath, recordId: slot.recordId, text, agent: "claude" });
+  const first = send(source, "first task");
+  let second;
+  try {
+    await until(() => h.starts.length === 1);
+    const sourceBefore = structuredClone(h.p.getProjectStore(source.projectPath).sessions.find(record => record.id === source.recordId));
+    h.messages.length = 0;
+    await h.send({ type: "createParallelChat", ...source });
+    const state = h.messages.find(message => message.type === "multiState" && message.focusChatId);
+    assert.ok(state, "the board identifies the newly created tile");
+    const sibling = h.p.findChatSlot(state.focusChatId);
+    assert.equal(sibling.projectPath, source.projectPath);
+    assert.notEqual(sibling.recordId, source.recordId);
+    assert.deepEqual(h.p.getChatSlots().slice(0, -1), h.slots);
+    const store = h.p.getProjectStore(source.projectPath);
+    assert.deepEqual(store.sessions.find(record => record.id === source.recordId), sourceBefore);
+    assert.deepEqual(store.sessions.find(record => record.id === sibling.recordId).items, []);
+    assert.deepEqual(store.sessions.find(record => record.id === sibling.recordId).agentIds, { claude: null, codex: null });
+    assert.equal(h.messages.some(message => message.type === "transcript" && message.chatId === source.chatId), false);
+
+    second = send(sibling, "independent task");
+    await until(() => h.starts.length === 2);
+    assert.equal(h.starts[0].options.resumeSessionId, "source-cli");
+    assert.equal(h.starts[1].options.resumeSessionId, undefined);
+    assert.equal(h.starts[0].options.cwd, h.starts[1].options.cwd);
+    await captureStopFallback(() => h.send({ type: "stop", chatId: sibling.chatId, path: sibling.projectPath }));
+    assert.equal(h.starts[1].options.signal.aborted, true);
+    assert.equal(h.starts[0].options.signal.aborted, false);
+    assert.ok(h.messages.some(message => message.type === "userMessage" && message.chatId === sibling.chatId && message.text === "independent task"));
+  } finally { firstFinished.resolve(); secondFinished.resolve(); await first; await second; }
+});
+
+test("a parallel chat request queued behind a session switch rejects the obsolete source", async () => {
+  const h = setup(); const source = h.slots[0];
+  const saving = gate(), release = gate(); let paused = false;
+  h.beforeUpdate = async key => { if (key === CHATS && !paused) { paused = true; saving.resolve(); await release.promise; } };
+  const switching = h.send({ type: "selectChatSession", chatId: source.chatId, recordId: h.records[1].id });
+  await saving.promise;
+  const stale = h.send({ type: "createParallelChat", ...source });
+  release.resolve(); await Promise.all([stale, switching]);
+  assert.deepEqual(h.p.getChatSlots().map(slot => slot.chatId), h.slots.map(slot => slot.chatId));
+  assert.match(h.errors.at(-1), /Исходный чат/);
+  assert.equal(h.messages.some(message => message.type === "error"), false);
+});
 
 test("run admission waits for a pending new session without blocking other tiles for the running turn", { timeout: 5000 }, async () => {
   const h = setup(); const selected = h.slots[0]; const saving = gate(); const release = gate(); const finished = gate();

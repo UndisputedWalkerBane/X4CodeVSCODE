@@ -53,7 +53,7 @@ const IN_MULTI_PANEL =
   (window as unknown as { __AGENT_HUB_SURFACE__?: string }).__AGENT_HUB_SURFACE__ === "multi-panel";
 
 const CHAT_COMMAND_TYPES = new Set([
-  "ready", "send", "steer", "saveTranscript", "permission", "newSession", "finishSession",
+  "ready", "send", "steer", "saveTranscript", "permission", "newSession", "createParallelChat", "finishSession",
   "showSessions", "showContext", "pickModel", "pickEffort", "stop", "choose",
   "selectChatProject", "selectChatSession", "selectChatAgent", "selectApiProvider", "apiModelSettings", "applyApiModelSetting",
   "pickAttachment", "saveAttachment",
@@ -654,6 +654,9 @@ function ChatTile({
   const editHintId = `message-edit-hint-${chatId ?? "main"}`;
   const sessionId = sessions[agent];
   const activeProject = projects.find((p) => projectKey(p) === activePath);
+  const parallelSourceRecordId = activeProject && !activeProject.archive && agentReady &&
+    !projectSwitching && !agentSwitching && messageEdit?.phase !== "saving" &&
+    bindingRef.current.projectPath === activePath ? bindingRef.current.recordId : undefined;
   const currentAttachmentUploads = attachmentUploads.filter(upload =>
     upload.target.path === activePath && upload.target.context.draftId ===
       (messageEdit?.draftId ?? normalAttachmentDraftRef.current));
@@ -2537,6 +2540,18 @@ function ChatTile({
         >
           ＋ Новая
         </button>
+        {!REMOTE && (
+          <button
+            className="finish-btn"
+            title="Открыть независимый чат этого проекта в мультичате"
+            disabled={!parallelSourceRecordId}
+            onClick={() => {
+              if (parallelSourceRecordId) post({ type: "createParallelChat", projectPath: activePath, recordId: parallelSourceRecordId });
+            }}
+          >
+            ＋ Параллельный чат
+          </button>
+        )}
         <button
           className="finish-btn"
           title="История сессий проекта: вернуться к старой или удалить"
@@ -3397,6 +3412,9 @@ function MultiChatBoard() {
   const [archivedProjects, setArchivedProjects] = useState<ProjectInfo[]>([]);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [chats, setChats] = useState<MultiChatDescriptor[]>([]);
+  const [focusChatId, setFocusChatId] = useState<string>();
+  const lastFocusedRequest = useRef<string | undefined>(undefined);
+  const focusTileRef = useRef<HTMLElement>(null);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [compactMode, setCompactMode] = useState(false);
   const [compactPending, setCompactPending] = useState(false);
@@ -3415,6 +3433,12 @@ function MultiChatBoard() {
       setArchivedProjects(event.data.archivedProjects ?? []);
       setChats(event.data.chats);
       setHasLoaded(true);
+      const requested = event.data.focusChatId;
+      if (requested && requested !== lastFocusedRequest.current && event.data.chats.some(slot => slot.chatId === requested)) {
+        lastFocusedRequest.current = requested;
+        setArchiveOpen(false);
+        setFocusChatId(requested);
+      }
       // Persist only host-confirmed bindings. Transcripts stay in the extension store.
       vscode.setState?.({ version: 1, boardId: event.data.boardId, chats: event.data.chats.map(({ chatId, projectPath, recordId, agent }) => ({ chatId, projectPath, recordId, agent })) });
     };
@@ -3422,6 +3446,14 @@ function MultiChatBoard() {
     vscode.postMessage({ type: "multiStateReady", chatIds: [] });
     return () => window.removeEventListener("message", onMessage);
   }, []);
+
+  useEffect(() => {
+    if (!focusChatId) return;
+    const tile = focusTileRef.current;
+    tile?.scrollIntoView({ block: "nearest" });
+    tile?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus({ preventScroll: true });
+    setFocusChatId(undefined);
+  }, [focusChatId]);
 
   return (
     <div className={`multi-chat-board${compactMode ? " is-compact" : ""}`}>
@@ -3466,12 +3498,13 @@ function MultiChatBoard() {
           className="multi-chat-grid"
           hidden={archiveOpen}
           data-count={chats.length}
+          data-many-chats={chats.length > 4 || undefined}
           aria-label="Независимые чаты Agent Hub"
         >
           {chats.map((slot) => {
             const project = [...projects, ...archivedProjects].find((item) => projectKey(item) === slot.projectPath);
             return (
-              <section className="multi-chat-tile" key={slot.chatId}>
+              <section className="multi-chat-tile" key={slot.chatId} ref={slot.chatId === focusChatId ? focusTileRef : undefined}>
                 <header className="multi-chat-tile-header">
                   <div className="multi-chat-tile-heading">
                     <span className="multi-chat-tile-title" title={`${project?.name ?? "Проект"} · ${slot.title}`}>

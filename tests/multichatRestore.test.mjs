@@ -19,7 +19,7 @@ await build({
     b.onResolve({ filter: /^(vscode|qrcode|node:child_process)$|^\.\/agents\/|^\.\/remoteServer$|^\.\/journal$/ }, ({ path }) => ({ path, namespace: "stub" }));
     b.onLoad({ filter: /.*/, namespace: "stub" }, ({ path }) => {
       const h = 'globalThis[Symbol.for("agent-hub-multichat-restore-tests")].current';
-      if (path === "vscode") return { contents: `export const workspace={getConfiguration:()=>({get:(_key,fallback)=>fallback})};export const window={createWebviewPanel:()=>${h}.createPanel()};export const Uri={joinPath:(...parts)=>parts.join("/")},commands={executeCommand:async()=>{}},ViewColumn={One:1},ConfigurationTarget={},ProgressLocation={},env={};export class ThemeIcon{};` };
+      if (path === "vscode") return { contents: `export const workspace={getConfiguration:()=>({get:(_key,fallback)=>fallback})};export const window={showErrorMessage:message=>${h}.errors.push(message),createWebviewPanel:()=>${h}.createPanel()};export const Uri={joinPath:(...parts)=>parts.join("/")},commands={executeCommand:async()=>{}},ViewColumn={One:1},ConfigurationTarget={},ProgressLocation={},env={};export class ThemeIcon{};` };
       if (path === "node:child_process") return { contents: 'export const spawn=()=>{throw new Error("unexpected external process")};' };
       if (path === "./journal") return { contents: 'export const readJournalContext=async()=>"";export const buildFinishPrompt=()=>"";' };
       if (path === "./remoteServer") return { contents: 'export class RemoteServer{};export const enableTailscaleFunnel=()=>{};export const generateToken=()=>"";export const lanAddresses=()=>[];export const tailscaleInfo=()=>{};' };
@@ -70,7 +70,7 @@ function setup({ global = new Map(), workspace = new Map(), archived = false } =
   ];
   const records = projects.map((project, i) => ({ id: `record-${i}`, title: `Session ${i}`, createdAt: 1, updatedAt: 1, agentIds: { claude: `claude-${i}`, codex: `codex-${i}` }, items: [{ role: "user", text: `Transcript ${i}` }] }));
   if (!global.has(STORE)) global.set(STORE, Object.fromEntries(projects.map((project, i) => [project.id, { activeId: records[i].id, sessions: [records[i]] }])));
-  const h = { global, workspace, projects, records, panels: [] };
+  const h = { global, workspace, projects, records, panels: [], errors: [] };
   h.createPanel = () => { const panel = panelFixture(); h.panels.push(panel); return panel; };
   current = h;
   const p = Object.create(ChatViewProvider.prototype);
@@ -124,6 +124,102 @@ test("a first board without any saved layout still creates the default four inde
   assert.equal(h.p.getChatSlots().length, 4);
   assert.equal(new Set(h.p.getChatSlots().map((slot) => slot.recordId)).size, 4);
   assert.deepEqual(h.workspace.get(CHATS), h.p.getChatSlots());
+});
+
+for (const surface of ["view", "panel"]) {
+  test(`parallel chat from ${surface} opens a pristine board with one blank tile and focuses it after ready`, async () => {
+    const h = setup(); h.p[surface] = panelFixture();
+    const source = h.slots[1];
+    await h.p.onMessage({ type: "createParallelChat", projectPath: source.projectPath, recordId: source.recordId }, "vscode", undefined, surface);
+    assert.equal(h.panels.length, 1, "the new tile opens in a multichat editor");
+    const panel = h.panels[0]; const slots = h.p.getChatSlots();
+    assert.equal(slots.length, 1);
+    const [sibling] = slots;
+    assert.notEqual(sibling.recordId, source.recordId);
+    assert.equal(sibling.projectPath, source.projectPath);
+    const store = h.p.getProjectStore(source.projectPath);
+    assert.equal(store.activeId, source.recordId);
+    assert.deepEqual(store.sessions.find(record => record.id === source.recordId), h.records[0]);
+    assert.deepEqual(store.sessions.find(record => record.id === sibling.recordId).agentIds, { claude: null, codex: null });
+    assert.deepEqual(store.sessions.find(record => record.id === sibling.recordId).items, []);
+    assert.deepEqual(h.workspace.get(CHATS), slots);
+    assert.ok(panel.messages.some(message => message.type === "multiState" && message.focusChatId === sibling.chatId));
+    panel.messages.length = 0;
+    await panel.send({ type: "multiStateReady", chatIds: [] });
+    assert.ok(panel.messages.some(message => message.type === "multiState" && message.focusChatId === sibling.chatId));
+    panel.messages.length = 0;
+    await panel.send({ type: "ready", chatId: sibling.chatId });
+    assert.equal(panel.messages.some(message => message.type === "multiState" && message.focusChatId), false, "later hydration doesn't steal focus");
+  });
+}
+
+test("parallel creation rejects unbound, archived, remote and spoofed requests without opening a board", async () => {
+  const h = setup({ archived: true }); h.p.view = panelFixture();
+  const source = h.slots[1];
+  const valid = { type: "createParallelChat", projectPath: source.projectPath, recordId: source.recordId };
+  const remote = [];
+  await h.p.onMessage(valid, "remote", { send: message => remote.push(message) });
+  assert.equal(remote[0]?.type, "info");
+  for (const override of [{ chatId: source.chatId }, { projectPath: h.slots[0].projectPath, recordId: h.slots[0].recordId }, { projectPath: "" }, { projectPath: null }, { recordId: "other-record" }]) {
+    const start = h.errors.length;
+    await h.p.onMessage({ ...valid, ...override }, "vscode", undefined, "view");
+    assert.equal(h.errors.length, start + 1, JSON.stringify(override));
+  }
+  assert.deepEqual(h.p.getChatSlots(), []);
+  assert.equal(h.panels.length, 0);
+  assert.equal(h.p.getProjectStore(source.projectPath).sessions.length, 1);
+});
+
+test("parallel creation preserves a closed board's layout and reveals an open board for the next request", async () => {
+  const h = setup(); h.p.view = panelFixture();
+  await h.p.saveChatSlots(h.slots);
+  const source = h.slots[1];
+  const click = () => h.p.onMessage({ type: "createParallelChat", projectPath: source.projectPath, recordId: source.recordId }, "vscode", undefined, "view");
+  await click();
+  assert.deepEqual(h.p.getChatSlots().slice(0, 2), h.slots);
+  assert.equal(h.p.getChatSlots().length, 3);
+  await h.panels[0].send({ type: "multiStateReady", chatIds: [] });
+  await click();
+  assert.equal(h.panels.length, 1);
+  assert.equal(h.panels[0].reveals, 1);
+  assert.equal(h.p.getChatSlots().length, 4);
+  assert.equal(h.panels[0].messages.filter(message => message.type === "multiState").at(-1).focusChatId, h.p.getChatSlots().at(-1).chatId);
+});
+
+test("a failed parallel layout write notifies without changing the transcript or leaving an orphan session", async () => {
+  const h = setup(); h.p.view = panelFixture();
+  const source = h.slots[1];
+  const update = h.p.context.workspaceState.update; let failed = false;
+  h.p.context.workspaceState.update = async (key, value) => {
+    if (key === CHATS && !failed) { failed = true; throw new Error("board save failed"); }
+    await update(key, value);
+  };
+  await h.p.onMessage({ type: "createParallelChat", projectPath: source.projectPath, recordId: source.recordId }, "vscode", undefined, "view");
+  assert.match(h.errors.at(-1), /Не удалось сохранить/);
+  assert.equal(h.p.view.messages.some(message => message.type === "error"), false);
+  assert.deepEqual(h.p.getProjectStore(source.projectPath).sessions, [h.records[0]]);
+  assert.deepEqual(h.p.getChatSlots(), []);
+});
+
+test("a compact-mode shortcut during parallel creation keeps the requested pristine layout", async () => {
+  const h = setup(); h.p.view = panelFixture();
+  const source = h.slots[1];
+  const update = h.p.context.globalState.update;
+  let saving, release;
+  const started = new Promise(resolve => { saving = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  h.p.context.globalState.update = async (key, value) => {
+    if (key === STORE) { saving(); await hold; }
+    await update(key, value);
+  };
+  const create = h.p.onMessage({ type: "createParallelChat", projectPath: source.projectPath, recordId: source.recordId }, "vscode", undefined, "view");
+  await started;
+  const compact = h.p.toggleCompactMode();
+  release(); await Promise.all([create, compact]);
+  const slots = h.p.getChatSlots();
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0].chatId, h.panels[0].messages.find(message => message.type === "multiState" && message.focusChatId)?.focusChatId);
+  assert.equal(h.p.getProjectStore(source.projectPath).sessions.length, 2, "only one sibling follows the existing source conversation");
 });
 
 test("restored panel metadata wins over a different window in the same workspace", async () => {

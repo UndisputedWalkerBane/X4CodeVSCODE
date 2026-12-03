@@ -110,6 +110,7 @@ export type WebviewToHost =
   | { type: "setCompactMode"; enabled: boolean }
   | { type: "multiStateReady"; chatIds: string[] }
   | { type: "createChat"; projectPath?: string }
+  | { type: "createParallelChat"; projectPath: string; recordId: string; chatId?: string }
   | { type: "removeChat"; chatId: string }
   | { type: "selectChatProject"; chatId: string; projectPath: string }
   | { type: "selectChatSession"; chatId: string; recordId: string }
@@ -283,7 +284,7 @@ export type HostToWebview =
   | { type: "permissionResolved"; requestId: string; allow: boolean; path?: string; chatId?: string }
   | { type: "projects"; projects: ProjectInfo[]; archivedProjects?: ProjectInfo[]; activePath: string; chatId?: string }
   | { type: "transcript"; path: string; items: unknown[]; chatId?: string; recordId?: string }
-  | { type: "multiState"; boardId?: string; projects: ProjectInfo[]; archivedProjects?: ProjectInfo[]; chats: MultiChatDescriptor[] }
+  | { type: "multiState"; boardId?: string; focusChatId?: string; projects: ProjectInfo[]; archivedProjects?: ProjectInfo[]; chats: MultiChatDescriptor[] }
   | { type: "compactMode"; enabled: boolean; pending?: boolean; error?: string }
   | ({ type: "agentInfo"; agent: AgentId; path?: string; chatId?: string; recordId?: string; requestedAgent?: AgentId; requestedApiProfileId?: string | null; contextRequestId?: string; error?: string } & ApiProviderBinding)
   | { type: "apiProviders"; profiles: ApiProviderOption[] }
